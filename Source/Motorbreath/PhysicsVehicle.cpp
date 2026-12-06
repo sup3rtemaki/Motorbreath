@@ -20,6 +20,7 @@
 #include "Kismet/KismetMathLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Materials/MaterialInterface.h"
+#include "Mine.h"
 #include "NiagaraComponent.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
@@ -1318,7 +1319,8 @@ void APhysicsVehicle::FireSelectedWeapon()
         return;
     }
 
-    const bool bIsMine = MineWeaponClass && WeaponClass == MineWeaponClass.Get();
+    const bool bIsMine = WeaponClass->IsChildOf(AMine::StaticClass()) ||
+        (MineWeaponClass && WeaponClass->IsChildOf(MineWeaponClass.Get()));
     USceneComponent* WeaponSpawnPoint = bIsMine ? DroppedSpawnPoint.Get() : MissileSpawnPoint.Get();
     if (!WeaponSpawnPoint || !GetWorld())
     {
@@ -1329,18 +1331,33 @@ void APhysicsVehicle::FireSelectedWeapon()
 
     FNumericProperty* DamageProperty = CastField<FNumericProperty>(
         FindFProperty<FProperty>(WeaponClass, TEXT("Damage")));
-    FObjectPropertyBase* TargetActorProperty = CastField<FObjectPropertyBase>(
-        FindFProperty<FProperty>(WeaponClass, TEXT("TargetActor")));
-    if (!DamageProperty || !DamageProperty->IsFloatingPoint() || !TargetActorProperty)
+    FProperty* TargetProperty = FindFProperty<FProperty>(WeaponClass, TEXT("TargetActor"));
+    FObjectPropertyBase* TargetActorProperty = CastField<FObjectPropertyBase>(TargetProperty);
+    if (!DamageProperty || !DamageProperty->IsFloatingPoint())
     {
-        UE_LOG(LogPhysicsVehicle, Error, TEXT("Selected weapon class must expose floating-point Damage and object TargetActor properties."));
+        UE_LOG(LogPhysicsVehicle, Error, TEXT("Selected weapon class '%s' must expose a floating-point Damage property."), *WeaponClass->GetName());
+        bFireSelectedWeapon = false;
+        return;
+    }
+    if (TargetProperty && (!TargetActorProperty || CastField<FClassProperty>(TargetProperty) ||
+        !TargetActorProperty->PropertyClass->IsChildOf(AActor::StaticClass())))
+    {
+        UE_LOG(LogPhysicsVehicle, Error, TEXT("Selected weapon class '%s' has an invalid TargetActor property."), *WeaponClass->GetName());
         bFireSelectedWeapon = false;
         return;
     }
 
     double NearestTargetDistance = 0.0;
     AActor* ClosestTargetActor = nullptr;
-    FindNearestTarget(NearestTargetDistance, ClosestTargetActor);
+    if (TargetActorProperty)
+    {
+        FindNearestTarget(NearestTargetDistance, ClosestTargetActor);
+        if (ClosestTargetActor && !ClosestTargetActor->IsA(TargetActorProperty->PropertyClass))
+        {
+            UE_LOG(LogPhysicsVehicle, Error, TEXT("Nearest target is incompatible with TargetActor on weapon class '%s'."), *WeaponClass->GetName());
+            return;
+        }
+    }
 
     if (ProjectileSpawnPoint && MuzzleflashSystem)
     {
@@ -1365,7 +1382,10 @@ void APhysicsVehicle::FireSelectedWeapon()
 
     DamageProperty->SetFloatingPointPropertyValue(
         DamageProperty->ContainerPtrToValuePtr<void>(SpawnedWeapon), 0.0);
-    TargetActorProperty->SetObjectPropertyValue_InContainer(SpawnedWeapon, ClosestTargetActor);
+    if (TargetActorProperty)
+    {
+        TargetActorProperty->SetObjectPropertyValue_InContainer(SpawnedWeapon, ClosestTargetActor);
+    }
     SpawnedWeapon = UGameplayStatics::FinishSpawningActor(
         SpawnedWeapon, SpawnTransform, ESpawnActorScaleMethod::SelectDefaultAtRuntime);
     if (!SpawnedWeapon)
@@ -1775,6 +1795,17 @@ void APhysicsVehicle::UpdateHealthBar()
             UE_LOG(LogPhysicsVehicle, Error, TEXT("Vehicle health bar component is missing."));
             bReportedMissingEnemyHealthBar = true;
         }
+        return;
+    }
+
+    // Controllers can possess the vehicle after BeginPlay, so the local check runs every update.
+    const bool bShowHealthBar = !IsLocallyControlled();
+    if (EnemyHealthBar->IsVisible() != bShowHealthBar)
+    {
+        EnemyHealthBar->SetVisibility(bShowHealthBar);
+    }
+    if (!bShowHealthBar)
+    {
         return;
     }
 

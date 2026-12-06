@@ -1,5 +1,8 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "../GuidedMissile.h"
+#include "../Mine.h"
+#include "../Missile.h"
 #include "../PhysicsVehicle.h"
 
 #include "Components/SceneComponent.h"
@@ -147,6 +150,52 @@ bool FPhysicsVehicleSelectedWeaponTest::RunTest(const FString& Parameters)
     if (TestEqual(TEXT("A request during cooldown keeps the missile stack"), Inventory->Weapons.Num(), 1))
     {
         TestEqual(TEXT("A request during cooldown does not consume ammunition"), Inventory->Weapons[0].Quantity, 1);
+    }
+
+    Inventory->Weapons.Empty();
+    const TArray<UClass*> NativeWeaponClasses = {
+        AMine::StaticClass(), AMissile::StaticClass(), AGuidedMissile::StaticClass()
+    };
+    for (UClass* NativeWeaponClass : NativeWeaponClasses)
+    {
+        FWeaponStruct Item;
+        Item.Id = 3;
+        Item.Name = NativeWeaponClass->GetName();
+        Item.Quantity = 1;
+        Item.Weapon = NativeWeaponClass;
+        Vehicle->AddWeapon(Item);
+        WeaponTimerProperty->SetPropertyValue_InContainer(Vehicle, 0.0);
+        Vehicle->RequestSelectedWeaponFire();
+        Vehicle->FireSelectedWeapon();
+
+        TArray<AActor*> Actors;
+        UGameplayStatics::GetAllActorsOfClass(World, NativeWeaponClass, Actors);
+        AActor* Spawned = nullptr;
+        for (AActor* Actor : Actors)
+        {
+            if (Actor->GetClass() == NativeWeaponClass)
+            {
+                Spawned = Actor;
+                break;
+            }
+        }
+        if (TestNotNull(FString::Printf(TEXT("Native %s is spawned"), *Item.Name), Spawned))
+        {
+            const USceneComponent* ExpectedSpawnPoint = NativeWeaponClass == AMine::StaticClass()
+                ? DroppedSpawnPoint : MissileSpawnPoint;
+            TestTrue(FString::Printf(TEXT("Native %s uses the correct spawn point"), *Item.Name),
+                Spawned->GetActorLocation().Equals(ExpectedSpawnPoint->GetComponentLocation(), 0.1));
+            if (AGuidedMissile* GuidedMissile = Cast<AGuidedMissile>(Spawned))
+            {
+                TestEqual(TEXT("Native guided missile receives the nearest target"),
+                    GuidedMissile->TargetActor.Get(), Target);
+            }
+        }
+        if (!TestEqual(FString::Printf(TEXT("Native %s is consumed"), *Item.Name),
+            Inventory->Weapons.Num(), 0))
+        {
+            break;
+        }
     }
 
     World->DestroyWorld(false);
