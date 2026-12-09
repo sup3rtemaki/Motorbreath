@@ -4,7 +4,7 @@
 #include "../Item.h"
 #include "../PhysicsVehicle.h"
 
-#include "Components/PrimitiveComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
 
@@ -53,6 +53,22 @@ bool FItemPickupTest::RunTest(const FString& Parameters)
     {
         TestEqual(TEXT("Pickup preserves weapon ID"), Inventory->Weapons[0].Id, 7);
         TestEqual(TEXT("Pickup preserves item quantity"), Inventory->Weapons[0].Quantity, 3);
+    }
+
+    AItem* ClientItem = World->SpawnActor<AItem>();
+    if (TestNotNull(TEXT("Client-side item"), ClientItem))
+    {
+        ClientItem->Item.Id = 7;
+        ClientItem->Item.Quantity = 3;
+        Vehicle->SetRole(ROLE_SimulatedProxy);
+        ClientItem->Capsule->OnComponentBeginOverlap.Broadcast(
+            ClientItem->Capsule, Vehicle, nullptr, 0, false, SweepResult);
+        Vehicle->SetRole(ROLE_Authority);
+        TestEqual(TEXT("Client overlap does not add a second copy of the pickup"), Inventory->Weapons.Num(), 1);
+        if (Inventory->Weapons.Num() == 1)
+        {
+            TestEqual(TEXT("Client overlap does not change quantity"), Inventory->Weapons[0].Quantity, 3);
+        }
     }
 
     World->DestroyWorld(false);

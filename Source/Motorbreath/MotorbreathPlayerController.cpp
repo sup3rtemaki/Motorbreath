@@ -14,6 +14,7 @@
 #include "Components/InputComponent.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
+#include "EngineUtils.h"
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/PlayerState.h"
 #include "UObject/ConstructorHelpers.h"
@@ -22,8 +23,10 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "GuidedMissile.h"
+#include "Engine/Engine.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
+#include "Engine/World.h"
 #include "Misc/AutomationTest.h"
 #endif
 
@@ -81,6 +84,79 @@ namespace
             }
         }
         return nullptr;
+    }
+
+    FProperty* FindAuthoredStructField(UStruct* Struct, const TCHAR* FieldName)
+    {
+        const FString ExpectedName = NormalizeReflectionName(FieldName);
+        for (TFieldIterator<FProperty> It(Struct); It; ++It)
+        {
+            if (NormalizeReflectionName(It->GetAuthoredName()) == ExpectedName)
+            {
+                return *It;
+            }
+        }
+        return nullptr;
+    }
+
+    bool UpdateNativeRadar(APhysicsVehicle* OwnerVehicle, AActor* Radar)
+    {
+        FArrayProperty* Detected = CastField<FArrayProperty>(
+            FindReflectedProperty(Radar->GetClass(), TEXT("DetectedActors")));
+        FNumericProperty* RangeProperty = CastField<FNumericProperty>(
+            FindReflectedProperty(Radar->GetClass(), TEXT("Range")));
+        FStructProperty* Blip = Detected ? CastField<FStructProperty>(Detected->Inner) : nullptr;
+        FBoolProperty* Visible = Blip ? CastField<FBoolProperty>(
+            FindAuthoredStructField(Blip->Struct, TEXT("Visible"))) : nullptr;
+        FStructProperty* Position = Blip ? CastField<FStructProperty>(
+            FindAuthoredStructField(Blip->Struct, TEXT("ScreenPosition"))) : nullptr;
+        FStructProperty* Color = Blip ? CastField<FStructProperty>(
+            FindAuthoredStructField(Blip->Struct, TEXT("Color"))) : nullptr;
+        if (!Detected || !RangeProperty || !RangeProperty->IsFloatingPoint() || !Visible ||
+            !Position || Position->Struct != TBaseStructure<FVector2D>::Get() ||
+            !Color || Color->Struct != TBaseStructure<FLinearColor>::Get())
+        {
+            UE_LOG(LogMotorbreathPlayerController, Error,
+                TEXT("Radar %s has incompatible Range or DetectedActors properties."), *GetNameSafe(Radar));
+            return false;
+        }
+
+        const double Range = RangeProperty->GetFloatingPointPropertyValue(
+            RangeProperty->ContainerPtrToValuePtr<void>(Radar));
+        if (!FMath::IsFinite(Range) || Range <= 0.0)
+        {
+            UE_LOG(LogMotorbreathPlayerController, Error,
+                TEXT("Radar %s has an invalid Range: %g."), *GetNameSafe(Radar), Range);
+            return false;
+        }
+
+        FScriptArrayHelper Blips(Detected, Detected->ContainerPtrToValuePtr<void>(Radar));
+        Blips.EmptyValues();
+        const FVector OwnerLocation = OwnerVehicle->GetActorLocation();
+        const FRotator OwnerYaw(0.0, OwnerVehicle->GetActorRotation().Yaw, 0.0);
+        for (TActorIterator<APhysicsVehicle> It(OwnerVehicle->GetWorld()); It; ++It)
+        {
+            APhysicsVehicle* Target = *It;
+            if (Target == OwnerVehicle)
+            {
+                continue;
+            }
+            const FVector Delta = Target->GetActorLocation() - OwnerLocation;
+            if (Delta.SizeSquared() > FMath::Square(Range))
+            {
+                continue;
+            }
+
+            const FVector LocalDelta = OwnerYaw.UnrotateVector(Delta);
+            const int32 Index = Blips.AddValue();
+            uint8* Entry = Blips.GetRawPtr(Index);
+            Visible->SetPropertyValue_InContainer(Entry, true);
+            *Position->ContainerPtrToValuePtr<FVector2D>(Entry) = FVector2D(
+                FMath::Clamp(-LocalDelta.Y / Range, -1.0, 1.0),
+                FMath::Clamp(LocalDelta.X / Range, -1.0, 1.0));
+            *Color->ContainerPtrToValuePtr<FLinearColor>(Entry) = Target->GetPlayerColor();
+        }
+        return true;
     }
 
     FProperty* FindFunctionParameter(UFunction* Function, const TCHAR* ParameterName)
@@ -428,6 +504,10 @@ void AMotorbreathPlayerController::Tick(float DeltaSeconds)
         PhysicsVehicle->GetHealth() / 100.0);
     InvokeBlueprintFunctionWithPercent(InGameHUD, TEXT("Event Change ArmorBar Percent"),
         PhysicsVehicle->GetArmor() / 100.0);
+    if (bUpdateRadarInNativeCode && IsValid(RadarManager))
+    {
+        bUpdateRadarInNativeCode = UpdateNativeRadar(PhysicsVehicle, RadarManager);
+    }
 }
 
 void AMotorbreathPlayerController::SetupInputComponent()
@@ -543,7 +623,7 @@ void AMotorbreathPlayerController::HandleTurn(const FInputActionValue& Value)
 {
     if (APhysicsVehicle* Vehicle = GetControlledVehicle())
     {
-        Vehicle->Server_SetSteeringAngle(Value.Get<float>(), true);
+        Vehicle->SetVehicleSteering(Value.Get<float>(), true);
     }
 }
 
@@ -551,7 +631,7 @@ void AMotorbreathPlayerController::HandleTurnCompleted(const FInputActionValue&)
 {
     if (APhysicsVehicle* Vehicle = GetControlledVehicle())
     {
-        Vehicle->Server_SetSteeringAngle(0.0, false);
+        Vehicle->SetVehicleSteering(0.0, false);
     }
 }
 
@@ -764,10 +844,22 @@ void AMotorbreathPlayerController::BindInventoryDelegates()
         &AMotorbreathPlayerController::HandleWeaponChanged);
     PhysicsVehicleInventory->UpdateCurrentWeapon.AddUniqueDynamic(this,
         &AMotorbreathPlayerController::HandleCurrentWeaponUpdated);
+    HandleWeaponChanged();
+    if (!PhysicsVehicleInventory->Weapons.IsEmpty())
+    {
+        HandleCurrentWeaponUpdated();
+    }
 }
 
 void AMotorbreathPlayerController::UpdateRadarReferences()
 {
+    if (IsValid(RadarManager))
+    {
+        RemoveTickPrerequisiteActor(RadarManager);
+    }
+    bUpdateRadarInNativeCode = false;
+    RadarManager = nullptr;
+
     if (!IsValid(PhysicsVehicle) || !IsValid(InGameHUD))
     {
         return;
@@ -782,8 +874,6 @@ void AMotorbreathPlayerController::UpdateRadarReferences()
             TEXT("The vehicle radar child actor is unavailable."));
         return;
     }
-    RadarManager = RadarActor;
-
     UObject* RadarWidget = GetObjectPropertyValue(InGameHUD, TEXT("UW_Radar"));
     if (!RadarWidget)
     {
@@ -792,7 +882,15 @@ void AMotorbreathPlayerController::UpdateRadarReferences()
         return;
     }
 
-    SetObjectPropertyValue(RadarWidget, TEXT("RadarManager"), RadarManager);
+    if (!SetObjectPropertyValue(RadarWidget, TEXT("RadarManager"), RadarActor))
+    {
+        return;
+    }
+
+    RadarManager = RadarActor;
+    // Let the Blueprint's tick finish before replacing its legacy vehicle list.
+    AddTickPrerequisiteActor(RadarManager);
+    bUpdateRadarInNativeCode = UpdateNativeRadar(PhysicsVehicle, RadarManager);
 }
 
 APhysicsVehicle* AMotorbreathPlayerController::GetControlledVehicle() const
@@ -869,9 +967,103 @@ void AMotorbreathPlayerController::Client_CreateHUDAndMappingContext_Implementat
     InGameHUD = nullptr;
     EnsureHUD();
     AddCarMappingContext(false);
+    UpdateRadarReferences();
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNativeRadarTest, "Motorbreath.Radar.VehicleDetection",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNativeRadarTest::RunTest(const FString& Parameters)
+{
+    UClass* RadarClass = LoadClass<AActor>(nullptr,
+        TEXT("/Game/Blueprints/HUD/BP_RadarManager.BP_RadarManager_C"));
+    UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+    if (!TestNotNull(TEXT("Radar Blueprint class"), RadarClass) ||
+        !TestNotNull(TEXT("Test world"), World))
+    {
+        if (World)
+        {
+            World->DestroyWorld(false);
+        }
+        return false;
+    }
+
+    FWorldContext& Context = GEngine->CreateNewWorldContext(EWorldType::Game);
+    Context.SetCurrentWorld(World);
+    AActor* Radar = World->SpawnActor<AActor>(RadarClass);
+    APhysicsVehicle* Owner = World->SpawnActor<APhysicsVehicle>();
+    APhysicsVehicle* Target = World->SpawnActor<APhysicsVehicle>();
+    FNumericProperty* Range = Radar ? CastField<FNumericProperty>(
+        FindReflectedProperty(Radar->GetClass(), TEXT("Range"))) : nullptr;
+    FArrayProperty* Detected = Radar ? CastField<FArrayProperty>(
+        FindReflectedProperty(Radar->GetClass(), TEXT("DetectedActors"))) : nullptr;
+    FStructProperty* Blip = Detected ? CastField<FStructProperty>(Detected->Inner) : nullptr;
+    FStructProperty* Position = Blip ? CastField<FStructProperty>(
+        FindAuthoredStructField(Blip->Struct, TEXT("ScreenPosition"))) : nullptr;
+    FBoolProperty* Visible = Blip ? CastField<FBoolProperty>(
+        FindAuthoredStructField(Blip->Struct, TEXT("Visible"))) : nullptr;
+    if (!TestNotNull(TEXT("Radar actor"), Radar) || !TestNotNull(TEXT("Owner vehicle"), Owner) ||
+        !TestNotNull(TEXT("Target vehicle"), Target) || !TestNotNull(TEXT("Range property"), Range) ||
+        !TestTrue(TEXT("Range is floating point"), Range && Range->IsFloatingPoint()) ||
+        !TestNotNull(TEXT("DetectedActors property"), Detected) ||
+        !TestNotNull(TEXT("Blip position property"), Position) ||
+        !TestNotNull(TEXT("Blip visible property"), Visible) ||
+        !TestTrue(TEXT("Blip position is a vector2D"),
+            Position && Position->Struct == TBaseStructure<FVector2D>::Get()))
+    {
+        GEngine->DestroyWorldContext(World);
+        World->DestroyWorld(false);
+        return false;
+    }
+
+    Range->SetFloatingPointPropertyValue(Range->ContainerPtrToValuePtr<void>(Radar), 1000.0);
+    Target->SetActorLocation(FVector(500.0, 0.0, 0.0));
+    TestTrue(TEXT("Initial update succeeds"), UpdateNativeRadar(Owner, Radar));
+    FScriptArrayHelper Blips(Detected, Detected->ContainerPtrToValuePtr<void>(Radar));
+    TestEqual(TEXT("Only the other vehicle is shown"), Blips.Num(), 1);
+    if (Blips.Num() == 1)
+    {
+        const FVector2D Result = *Position->ContainerPtrToValuePtr<FVector2D>(Blips.GetRawPtr(0));
+        TestTrue(TEXT("Forward vehicle is above center"), Result.Equals(FVector2D(0.0, 0.5)));
+        TestTrue(TEXT("Detected vehicle is visible"),
+            Visible->GetPropertyValue_InContainer(Blips.GetRawPtr(0)));
+    }
+
+    Target->SetActorLocation(FVector(0.0, 500.0, 0.0));
+    TestTrue(TEXT("Side update succeeds"), UpdateNativeRadar(Owner, Radar));
+    if (Blips.Num() == 1)
+    {
+        const FVector2D Result = *Position->ContainerPtrToValuePtr<FVector2D>(Blips.GetRawPtr(0));
+        TestTrue(TEXT("Right-hand vehicle has the correct horizontal coordinate"),
+            Result.Equals(FVector2D(-0.5, 0.0)));
+    }
+    else
+    {
+        AddError(TEXT("Side update should contain one vehicle."));
+    }
+
+    Target->SetActorLocation(FVector(1001.0, 0.0, 0.0));
+    APhysicsVehicle* LateTarget = World->SpawnActor<APhysicsVehicle>();
+    if (TestNotNull(TEXT("Late vehicle"), LateTarget))
+    {
+        LateTarget->SetActorLocation(FVector(0.0, 1000.0, 0.0));
+        Owner->SetActorRotation(FRotator(0.0, 90.0, 0.0));
+        TestTrue(TEXT("Second update succeeds"), UpdateNativeRadar(Owner, Radar));
+        TestEqual(TEXT("Out-of-range vehicle is excluded and late vehicle at boundary is included"),
+            Blips.Num(), 1);
+        if (Blips.Num() == 1)
+        {
+            const FVector2D Result = *Position->ContainerPtrToValuePtr<FVector2D>(Blips.GetRawPtr(0));
+            TestTrue(TEXT("Radar rotates with the owner's yaw"), Result.Equals(FVector2D(0.0, 1.0)));
+        }
+    }
+
+    GEngine->DestroyWorldContext(World);
+    World->DestroyWorld(false);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWeaponHUDConversionTest, "Motorbreath.Inventory.WeaponHUDConversion",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

@@ -8,12 +8,27 @@
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FWeaponChangedSignature);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FUpdateCurrentWeaponSignature);
 
+USTRUCT()
+struct FReplicatedInventoryState
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    TArray<FWeaponStruct> Weapons;
+
+    UPROPERTY()
+    int32 InventoryIndex = 0;
+};
+
 UCLASS(ClassGroup = (Custom), meta = (BlueprintSpawnableComponent))
 class MOTORBREATH_API UInventory : public UActorComponent
 {
     GENERATED_BODY()
 
 public:
+    UInventory();
+    virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
     UPROPERTY(BlueprintAssignable, Category = "Inventory")
     FWeaponChangedSignature WeaponChanged;
 
@@ -46,4 +61,13 @@ public:
 
 protected:
     virtual void BeginPlay() override;
+
+private:
+    UPROPERTY(ReplicatedUsing = OnRep_InventoryState)
+    FReplicatedInventoryState ReplicatedInventoryState;
+
+    UFUNCTION()
+    void OnRep_InventoryState();
+
+    void UpdateReplicatedInventoryState();
 };

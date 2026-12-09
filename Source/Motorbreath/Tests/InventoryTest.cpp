@@ -5,6 +5,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "Misc/AutomationTest.h"
+#include "UObject/UnrealType.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInventoryFlowTest, "Motorbreath.Inventory.AddCycleSubtract",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -84,6 +85,53 @@ bool FInventoryFlowTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Descending an empty inventory keeps index valid"), Inventory->InventoryIndex, 0);
     Inventory->CycleInventoryAscending();
     TestEqual(TEXT("Ascending an empty inventory keeps index valid"), Inventory->InventoryIndex, 0);
+
+    FStructProperty* ReplicatedStateProperty = FindFProperty<FStructProperty>(
+        UInventory::StaticClass(), TEXT("ReplicatedInventoryState"));
+    UFunction* OnRepInventoryState = Inventory->FindFunction(TEXT("OnRep_InventoryState"));
+    if (!TestNotNull(TEXT("Replicated inventory state"), ReplicatedStateProperty) ||
+        !TestNotNull(TEXT("Inventory replication callback"), OnRepInventoryState))
+    {
+        World->DestroyWorld(false);
+        return false;
+    }
+
+    FReplicatedInventoryState* ReplicatedState =
+        ReplicatedStateProperty->ContainerPtrToValuePtr<FReplicatedInventoryState>(Inventory);
+    Inventory->AddItem(FirstItem);
+    Inventory->SubtractItem();
+    if (TestEqual(TEXT("Server publishes the remaining stack"), ReplicatedState->Weapons.Num(), 1))
+    {
+        TestEqual(TEXT("Server publishes consumed quantity"), ReplicatedState->Weapons[0].Quantity, 1);
+    }
+    Inventory->SubtractItem();
+    TestTrue(TEXT("Server publishes removal of the last item"), ReplicatedState->Weapons.IsEmpty());
+
+    ReplicatedState->Weapons = {FirstItem, SecondItem};
+    ReplicatedState->Weapons[1].Quantity = 3;
+    ReplicatedState->InventoryIndex = 1;
+    Inventory->ProcessEvent(OnRepInventoryState, nullptr);
+    TestEqual(TEXT("Replicated inventory applies both items"), Inventory->Weapons.Num(), 2);
+    TestEqual(TEXT("Replicated selection is applied"), Inventory->InventoryIndex, 1);
+    TestEqual(TEXT("Replicated inventory size follows the array"), Inventory->MaxInventorySize, 2);
+
+    ReplicatedState->Weapons[1].Quantity = 2;
+    Inventory->ProcessEvent(OnRepInventoryState, nullptr);
+    if (TestEqual(TEXT("Replicated update retains both items"), Inventory->Weapons.Num(), 2))
+    {
+        TestEqual(TEXT("Replicated consumption updates quantity"), Inventory->Weapons[1].Quantity, 2);
+    }
+    ReplicatedState->Weapons.RemoveAt(1);
+    ReplicatedState->InventoryIndex = 0;
+    Inventory->ProcessEvent(OnRepInventoryState, nullptr);
+    TestEqual(TEXT("Exhausted replicated item is removed"), Inventory->Weapons.Num(), 1);
+    TestEqual(TEXT("Selection returns to the remaining item"), Inventory->InventoryIndex, 0);
+
+    ReplicatedState->Weapons.Empty();
+    ReplicatedState->InventoryIndex = 0;
+    Inventory->ProcessEvent(OnRepInventoryState, nullptr);
+    TestTrue(TEXT("Replicated removal empties the inventory"), Inventory->Weapons.IsEmpty());
+    TestEqual(TEXT("Replicated removal resets inventory size"), Inventory->MaxInventorySize, 0);
 
     World->DestroyWorld(false);
     return true;

@@ -16,11 +16,15 @@
 #include "Camera/PlayerCameraManager.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Materials/MaterialInterface.h"
+#include "Bullet.h"
 #include "Mine.h"
+#include "Missile.h"
+#include "Misc/ScopeExit.h"
 #include "NiagaraComponent.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
@@ -103,7 +107,8 @@ APhysicsVehicle::APhysicsVehicle()
     PrimaryActorTick.bCanEverTick = true;
     bReplicates = true;
     bAlwaysRelevant = true;
-    SetReplicateMovement(true);
+    // Movement is replicated through VehicleNetState instead of the engine physics replication.
+    SetReplicateMovement(false);
 
     PhysicsMesh = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("PhysicsMesh"));
     SetRootComponent(PhysicsMesh);
@@ -235,8 +240,6 @@ APhysicsVehicle::APhysicsVehicle()
         TEXT("/Game/VFX/NS_Muzzleflash.NS_Muzzleflash"));
     static ConstructorHelpers::FObjectFinder<UNiagaraSystem> RamImpactSystem(
         TEXT("/Game/VFX/NS_TriangleFrags.NS_TriangleFrags"));
-    static ConstructorHelpers::FClassFinder<AActor> MachineGunBullet(
-        TEXT("/Game/Blueprints/DamageActors/Projectiles/BP_Bullet"));
     static ConstructorHelpers::FClassFinder<AActor> ArmorRepairCauser(
         TEXT("/Game/Blueprints/DamageActors/Heal/BP_RepairKit"));
     static ConstructorHelpers::FClassFinder<AActor> HealthRepairCauser(
@@ -345,10 +348,7 @@ APhysicsVehicle::APhysicsVehicle()
     {
         RamImpactNiagaraSystem = RamImpactSystem.Object;
     }
-    if (MachineGunBullet.Succeeded())
-    {
-        MachineGunBulletClass = MachineGunBullet.Class;
-    }
+    MachineGunBulletClass = ABullet::StaticClass();
     if (ArmorRepairCauser.Succeeded())
     {
         ArmorRepairCauserClass = ArmorRepairCauser.Class;
@@ -370,9 +370,9 @@ APhysicsVehicle::APhysicsVehicle()
     {
         UE_LOG(LogPhysicsVehicle, Error, TEXT("Could not load one or more vehicle death Niagara systems."));
     }
-    if (!Muzzleflash.Succeeded() || !MachineGunBullet.Succeeded())
+    if (!Muzzleflash.Succeeded())
     {
-        UE_LOG(LogPhysicsVehicle, Error, TEXT("Could not load the machine gun projectile class or muzzleflash system."));
+        UE_LOG(LogPhysicsVehicle, Error, TEXT("Could not load the muzzleflash system."));
     }
     if (!RamImpactSystem.Succeeded())
     {
@@ -452,9 +452,12 @@ void APhysicsVehicle::Tick(float DeltaSeconds)
     Super::Tick(DeltaSeconds);
     SetTickGroup(TG_PostPhysics);
 
-    if (HasAuthority())
+    const bool bSimulateLocally = ShouldSimulateLocally();
+    UpdateSimulationMode(bSimulateLocally);
+    CalculateVariables();
+
+    if (bSimulateLocally)
     {
-        CalculateVariables();
         if (!bIsDead)
         {
             HandleSuspensions();
@@ -467,6 +470,23 @@ void APhysicsVehicle::Tick(float DeltaSeconds)
         }
         HandleSkidEffects();
         UpdateVehicleAudio();
+        PublishNetState(DeltaSeconds);
+    }
+    else
+    {
+        SmoothNetworkMovement(DeltaSeconds);
+        if (!bIsDead)
+        {
+            // Wheel visuals only; suspension forces belong to the machine simulating this vehicle.
+            HandleSuspensions();
+            CurrentSteeringAngle = VehicleNetState.SteeringAngle;
+            TargetSteeringAngle = CurrentSteeringAngle;
+            UpdateSteering(DeltaSeconds);
+        }
+    }
+
+    if (HasAuthority())
+    {
         double NearestTargetDistance = 0.0;
         AActor* FoundNearestTarget = nullptr;
         FindNearestTarget(NearestTargetDistance, FoundNearestTarget);
@@ -497,6 +517,8 @@ void APhysicsVehicle::Tick(float DeltaSeconds)
     }
     if (IsLocallyControlled())
     {
+        PredictedMachineGunCooldown = FMath::Max(0.0, PredictedMachineGunCooldown - DeltaSeconds);
+        PredictedWeaponCooldown = FMath::Max(0.0, PredictedWeaponCooldown - DeltaSeconds);
         HandleCameras();
     }
     UpdateHealthBar();
@@ -575,7 +597,10 @@ void APhysicsVehicle::CalculateWheelSuspension(USceneComponent* Wheel, UStaticMe
         const double Velocity = FVector::DotProduct(SuspensionDirection, WheelVelocity);
         const double SpringForce = FMath::Clamp(Offset * SpringStrength - Velocity * SpringDamping, 0.0, SpringStrength * 50.0);
         const FVector ForceVector = SuspensionDirection * SpringForce;
-        PhysicsMesh->AddForceAtLocation(ForceVector, WheelPosition);
+        if (ShouldSimulateLocally())
+        {
+            PhysicsMesh->AddForceAtLocation(ForceVector, WheelPosition);
+        }
         Force = ForceVector.Size();
 
         if (bDebug)
@@ -601,7 +626,16 @@ void APhysicsVehicle::SetVehicleAcceleration(double NewAcceleration)
 {
     if (IsLocallyControlled())
     {
-        Server_SetAcceleration(NewAcceleration);
+        TargetAcceleration = NewAcceleration;
+    }
+}
+
+void APhysicsVehicle::SetVehicleSteering(double NewSteeringAngle, bool IsSteering)
+{
+    if (IsLocallyControlled())
+    {
+        TargetSteeringAngle = NewSteeringAngle;
+        bIsSteering = IsSteering;
     }
 }
 
@@ -609,7 +643,8 @@ void APhysicsVehicle::SetVehicleBrake(double NewBrake, bool Handbrake)
 {
     if (IsLocallyControlled())
     {
-        Server_SetBrake(NewBrake, Handbrake);
+        TargetBrake = NewBrake;
+        bHandbrake = Handbrake;
     }
 }
 
@@ -633,6 +668,15 @@ void APhysicsVehicle::Multicast_UpdateTransform_Implementation(FVector NewLocati
 {
     ReplicatedLocation = NewLocation;
     ReplicatedRotation = NewRotation;
+}
+
+void APhysicsVehicle::Multicast_SpawnNiagara_Implementation(UNiagaraSystem* System, FVector Location, FRotator Rotation, FVector Scale)
+{
+    if (System)
+    {
+        UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, System, Location, Rotation, Scale,
+            true, true, ENCPoolMethod::None, true);
+    }
 }
 
 void APhysicsVehicle::UpdateSteering(double DeltaSeconds)
@@ -935,8 +979,7 @@ void APhysicsVehicle::BeginPlay()
 
     NetUpdateFrequency = 66.0f;
     MinNetUpdateFrequency = 33.0f;
-    GetWorldTimerManager().SetTimer(
-        TransformUpdateTimerHandle, this, &APhysicsVehicle::Server_SendTransform, 0.05f, true);
+    SetReplicateMovement(false);
 }
 
 void APhysicsVehicle::InitializeBlueprintRuntimeComponents()
@@ -1117,9 +1160,8 @@ void APhysicsVehicle::HandleFrontCollisionOverlap(UPrimitiveComponent*, AActor* 
     RamTimer = 0.0;
     if (RamImpactNiagaraSystem)
     {
-        UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, RamImpactNiagaraSystem.Get(),
-            FrontCollisionBox->GetComponentLocation(), FRotator::ZeroRotator,
-            FVector::OneVector, true, true, ENCPoolMethod::None, true);
+        Multicast_SpawnNiagara(RamImpactNiagaraSystem.Get(),
+            FrontCollisionBox->GetComponentLocation(), FRotator::ZeroRotator, FVector::OneVector);
     }
     else
     {
@@ -1176,37 +1218,184 @@ void APhysicsVehicle::FindNearestTarget(double& Distance, AActor*& NearestActor)
     Distance = static_cast<double>(NearestDistance);
 }
 
+int32 APhysicsVehicle::PredictProjectile(UClass* ProjectileClass, USceneComponent* SpawnPoint)
+{
+    if (!ProjectileClass || !ProjectileClass->IsChildOf(ADamageActorBase::StaticClass()))
+    {
+        return 0;
+    }
+    if (!SpawnPoint || !GetWorld())
+    {
+        UE_LOG(LogPhysicsVehicle, Warning, TEXT("Cannot predict projectile '%s' without a spawn point and world."), *ProjectileClass->GetName());
+        return 0;
+    }
+
+    for (auto It = PredictedProjectiles.CreateIterator(); It; ++It)
+    {
+        if (!It.Value().IsValid())
+        {
+            It.RemoveCurrent();
+        }
+    }
+
+    const FTransform SpawnTransform = SpawnPoint->GetComponentTransform();
+    ADamageActorBase* Visual = GetWorld()->SpawnActorDeferred<ADamageActorBase>(
+        ProjectileClass, SpawnTransform, this, this, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+    if (!Visual)
+    {
+        UE_LOG(LogPhysicsVehicle, Warning, TEXT("Failed to spawn predicted projectile class '%s'."), *ProjectileClass->GetName());
+        return 0;
+    }
+
+    Visual->SetPredictedVisual();
+    Visual = Cast<ADamageActorBase>(UGameplayStatics::FinishSpawningActor(Visual, SpawnTransform));
+    if (!IsValid(Visual))
+    {
+        UE_LOG(LogPhysicsVehicle, Warning, TEXT("Predicted projectile class '%s' was destroyed during spawn."), *ProjectileClass->GetName());
+        return 0;
+    }
+
+    Visual->SetLifeSpan(2.0f);
+    const int32 PredictionId = NextProjectilePredictionId;
+    NextProjectilePredictionId = NextProjectilePredictionId == MAX_int32 ? 1 : NextProjectilePredictionId + 1;
+    PredictedProjectiles.Add(PredictionId, Visual);
+    const IConsoleVariable* Diagnostics =
+        IConsoleManager::Get().FindConsoleVariable(TEXT("motorbreath.BulletDiagnostics"));
+    if (Diagnostics && Diagnostics->GetInt() != 0)
+    {
+        UE_LOG(LogPhysicsVehicle, Log, TEXT("ProjectilePrediction Spawn: vehicle=%s actor=%s class=%s id=%d location=%s"),
+            *GetName(), *Visual->GetName(), *ProjectileClass->GetName(), PredictionId,
+            *Visual->GetActorLocation().ToString());
+    }
+    return PredictionId;
+}
+
+void APhysicsVehicle::ConfirmPredictedProjectile(int32 PredictionId)
+{
+    if (TWeakObjectPtr<ADamageActorBase>* Visual = PredictedProjectiles.Find(PredictionId))
+    {
+        const IConsoleVariable* Diagnostics =
+            IConsoleManager::Get().FindConsoleVariable(TEXT("motorbreath.BulletDiagnostics"));
+        if (Diagnostics && Diagnostics->GetInt() != 0)
+        {
+            UE_LOG(LogPhysicsVehicle, Log, TEXT("ProjectilePrediction Remove: vehicle=%s actor=%s id=%d"),
+                *GetName(), *GetNameSafe(Visual->Get()), PredictionId);
+        }
+        if (Visual->IsValid())
+        {
+            Visual->Get()->Destroy();
+        }
+        PredictedProjectiles.Remove(PredictionId);
+    }
+}
+
+void APhysicsVehicle::Client_RejectProjectilePrediction_Implementation(int32 PredictionId)
+{
+    ConfirmPredictedProjectile(PredictionId);
+}
+
+void APhysicsVehicle::CancelPredictedProjectileOnClient(int32 PredictionId)
+{
+    if (HasAuthority() && PredictionId != 0)
+    {
+        Client_RejectProjectilePrediction(PredictionId);
+    }
+}
+
 void APhysicsVehicle::RequestMachineGunFire()
 {
+    if (bIsDead)
+    {
+        return;
+    }
+
     if (HasAuthority())
     {
         bFireMachinegun = true;
     }
     else if (IsLocallyControlled())
     {
-        Server_RequestMachineGunFire();
+        if (PredictedMachineGunCooldown > 0.0)
+        {
+            Server_RequestMachineGunFire(0);
+            return;
+        }
+        PredictedMachineGunCooldown = FMath::Max(0.0, MaxMachineGunTime);
+        const int32 PredictionId = MachineGunBulletClass && MachineGunBulletClass->IsChildOf(ABullet::StaticClass())
+            ? PredictProjectile(MachineGunBulletClass.Get(), ProjectileSpawnPoint.Get()) : 0;
+        Server_RequestMachineGunFire(PredictionId);
     }
 }
 
-void APhysicsVehicle::Server_RequestMachineGunFire_Implementation()
+void APhysicsVehicle::Server_RequestMachineGunFire_Implementation(int32 PredictionId)
 {
+    if (bIsDead)
+    {
+        if (PredictionId != 0)
+        {
+            Client_RejectProjectilePrediction(PredictionId);
+        }
+        return;
+    }
+    if (bFireMachinegun)
+    {
+        if (PendingMachineGunPredictionId == 0)
+        {
+            PendingMachineGunPredictionId = PredictionId;
+        }
+        else if (PredictionId != 0)
+        {
+            Client_RejectProjectilePrediction(PredictionId);
+        }
+        return;
+    }
+    PendingMachineGunPredictionId = PredictionId;
     bFireMachinegun = true;
 }
 
 void APhysicsVehicle::RequestSelectedWeaponFire()
 {
+    if (bIsDead)
+    {
+        return;
+    }
+
     if (HasAuthority())
     {
         bFireSelectedWeapon = true;
     }
     else if (IsLocallyControlled())
     {
-        Server_RequestSelectedWeaponFire();
+        int32 PredictionId = 0;
+        if (PredictedWeaponCooldown <= 0.0 && VehicleInventory &&
+            VehicleInventory->Weapons.IsValidIndex(VehicleInventory->InventoryIndex))
+        {
+            const FWeaponStruct& SelectedWeapon = VehicleInventory->Weapons[VehicleInventory->InventoryIndex];
+            UClass* WeaponClass = SelectedWeapon.Weapon.Get();
+            if (SelectedWeapon.Quantity > 0 && WeaponClass && WeaponClass->IsChildOf(AMissile::StaticClass()))
+            {
+                PredictionId = PredictProjectile(WeaponClass, MissileSpawnPoint.Get());
+                if (PredictionId != 0)
+                {
+                    PredictedWeaponCooldown = FMath::Max(0.0, MaxWeaponTime);
+                }
+            }
+        }
+        Server_RequestSelectedWeaponFire(PredictionId);
     }
 }
 
-void APhysicsVehicle::Server_RequestSelectedWeaponFire_Implementation()
+void APhysicsVehicle::Server_RequestSelectedWeaponFire_Implementation(int32 PredictionId)
 {
+    if (bIsDead || bFireSelectedWeapon)
+    {
+        if (PredictionId != 0)
+        {
+            Client_RejectProjectilePrediction(PredictionId);
+        }
+        return;
+    }
+    PendingWeaponPredictionId = PredictionId;
     bFireSelectedWeapon = true;
 }
 
@@ -1214,6 +1403,23 @@ void APhysicsVehicle::FireMachinegun()
 {
     if (!HasAuthority() || MachineGunTimer != 0.0 || !bFireMachinegun)
     {
+        return;
+    }
+
+    const int32 PredictionId = PendingMachineGunPredictionId;
+    PendingMachineGunPredictionId = 0;
+    bool bPredictionTransferred = false;
+    ON_SCOPE_EXIT
+    {
+        if (PredictionId != 0 && !bPredictionTransferred)
+        {
+            Client_RejectProjectilePrediction(PredictionId);
+        }
+    };
+
+    if (bIsDead)
+    {
+        bFireMachinegun = false;
         return;
     }
 
@@ -1227,9 +1433,9 @@ void APhysicsVehicle::FireMachinegun()
         const FRotator SpawnRotation = ProjectileSpawnPoint->GetComponentRotation();
         if (MuzzleflashSystem)
         {
-            UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, MuzzleflashSystem.Get(),
+            Multicast_SpawnNiagara(MuzzleflashSystem.Get(),
                 SpawnLocation, FRotator(SpawnRotation.Pitch, SpawnRotation.Yaw + 270.0, SpawnRotation.Roll),
-                FVector::OneVector, true, true, ENCPoolMethod::None, true);
+                FVector::OneVector);
         }
         else
         {
@@ -1244,6 +1450,21 @@ void APhysicsVehicle::FireMachinegun()
                 nullptr, ESpawnActorScaleMethod::OverrideRootScale);
             if (Bullet)
             {
+                if (PredictionId != 0 && Bullet->IsA<ABullet>())
+                {
+                    ABullet* DamageActor = CastChecked<ABullet>(Bullet);
+                    DamageActor->SetOwner(this);
+                    DamageActor->SetPredictionId(PredictionId);
+                }
+                const IConsoleVariable* BulletDiagnostics =
+                    IConsoleManager::Get().FindConsoleVariable(TEXT("motorbreath.BulletDiagnostics"));
+                if (BulletDiagnostics && BulletDiagnostics->GetInt() != 0)
+                {
+                    UE_LOG(LogPhysicsVehicle, Log, TEXT("BulletDiagnostics Spawn: vehicle=%s actor=%s class=%s prediction=%d replicated=%d movementReplicated=%d location=%s scale=%s"),
+                        *GetName(), *Bullet->GetName(), *GetNameSafe(Bullet->GetClass()),
+                        PredictionId, Bullet->GetIsReplicated(), Bullet->IsReplicatingMovement(),
+                        *SpawnTransform.GetLocation().ToString(), *SpawnTransform.GetScale3D().ToString());
+                }
                 FNumericProperty* DamageProperty = CastField<FNumericProperty>(
                     FindFProperty<FProperty>(Bullet->GetClass(), TEXT("Damage")));
                 if (!DamageProperty || !DamageProperty->IsFloatingPoint())
@@ -1255,8 +1476,10 @@ void APhysicsVehicle::FireMachinegun()
                 {
                     DamageProperty->SetFloatingPointPropertyValue(
                         DamageProperty->ContainerPtrToValuePtr<void>(Bullet), 2.0);
-                    UGameplayStatics::FinishSpawningActor(
+                    AActor* FinishedBullet = UGameplayStatics::FinishSpawningActor(
                         Bullet, SpawnTransform, ESpawnActorScaleMethod::OverrideRootScale);
+                    bPredictionTransferred = IsValid(FinishedBullet) && FinishedBullet->GetIsReplicated() &&
+                        FinishedBullet->IsA<ABullet>();
                 }
             }
             else
@@ -1281,8 +1504,19 @@ void APhysicsVehicle::FireSelectedWeapon()
         return;
     }
 
+    const int32 PredictionId = PendingWeaponPredictionId;
+    PendingWeaponPredictionId = 0;
+    bool bPredictionTransferred = false;
+    ON_SCOPE_EXIT
+    {
+        if (PredictionId != 0 && !bPredictionTransferred)
+        {
+            Client_RejectProjectilePrediction(PredictionId);
+        }
+    };
+
     bFireSelectedWeapon = false;
-    if (WeaponTimer != 0.0)
+    if (bIsDead || WeaponTimer != 0.0)
     {
         return;
     }
@@ -1363,9 +1597,9 @@ void APhysicsVehicle::FireSelectedWeapon()
     {
         const FVector MuzzleLocation = ProjectileSpawnPoint->GetComponentLocation();
         const FRotator MuzzleRotation = ProjectileSpawnPoint->GetComponentRotation();
-        UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, MuzzleflashSystem.Get(),
+        Multicast_SpawnNiagara(MuzzleflashSystem.Get(),
             MuzzleLocation, FRotator(MuzzleRotation.Pitch, MuzzleRotation.Yaw + 270.0, MuzzleRotation.Roll),
-            FVector::OneVector, true, true, ENCPoolMethod::None, true);
+            FVector::OneVector);
     }
 
     const FTransform SpawnTransform = WeaponSpawnPoint->GetComponentTransform();
@@ -1380,8 +1614,19 @@ void APhysicsVehicle::FireSelectedWeapon()
         return;
     }
 
-    DamageProperty->SetFloatingPointPropertyValue(
-        DamageProperty->ContainerPtrToValuePtr<void>(SpawnedWeapon), 0.0);
+    if (PredictionId != 0 && SpawnedWeapon->IsA<AMissile>())
+    {
+        AMissile* DamageActor = CastChecked<AMissile>(SpawnedWeapon);
+        DamageActor->SetOwner(this);
+        DamageActor->SetPredictionId(PredictionId);
+    }
+
+    // Native classes define their own damage; the Blueprint mine is aligned to the same value.
+    if (bIsMine)
+    {
+        DamageProperty->SetFloatingPointPropertyValue(
+            DamageProperty->ContainerPtrToValuePtr<void>(SpawnedWeapon), 30.0);
+    }
     if (TargetActorProperty)
     {
         TargetActorProperty->SetObjectPropertyValue_InContainer(SpawnedWeapon, ClosestTargetActor);
@@ -1394,6 +1639,7 @@ void APhysicsVehicle::FireSelectedWeapon()
         bFireSelectedWeapon = false;
         return;
     }
+    bPredictionTransferred = SpawnedWeapon->GetIsReplicated() && SpawnedWeapon->IsA<AMissile>();
 
     VehicleInventory->SubtractItem();
     VehicleInventory->UpdateCurrentWeapon.Broadcast();
@@ -1422,6 +1668,10 @@ void APhysicsVehicle::CycleInventoryAscending()
     }
 
     VehicleInventory->CycleInventoryAscending();
+    if (!HasAuthority() && IsLocallyControlled())
+    {
+        Server_CycleInventory(true);
+    }
 }
 
 void APhysicsVehicle::CycleInventoryDescending()
@@ -1433,6 +1683,22 @@ void APhysicsVehicle::CycleInventoryDescending()
     }
 
     VehicleInventory->CycleInventoryDescending();
+    if (!HasAuthority() && IsLocallyControlled())
+    {
+        Server_CycleInventory(false);
+    }
+}
+
+void APhysicsVehicle::Server_CycleInventory_Implementation(bool bAscending)
+{
+    if (bAscending)
+    {
+        CycleInventoryAscending();
+    }
+    else
+    {
+        CycleInventoryDescending();
+    }
 }
 
 void APhysicsVehicle::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -1442,6 +1708,97 @@ void APhysicsVehicle::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutL
     DOREPLIFETIME(APhysicsVehicle, Armor);
     DOREPLIFETIME(APhysicsVehicle, TargetLocation);
     DOREPLIFETIME(APhysicsVehicle, TargetRotation);
+    DOREPLIFETIME_CONDITION(APhysicsVehicle, VehicleNetState, COND_SkipOwner);
+    DOREPLIFETIME(APhysicsVehicle, bIsDead);
+}
+
+bool APhysicsVehicle::ShouldSimulateLocally() const
+{
+    return IsLocallyControlled();
+}
+
+void APhysicsVehicle::UpdateSimulationMode(bool bSimulateLocally)
+{
+    if (bSimulateLocally == bWasSimulatingLocally)
+    {
+        return;
+    }
+    bWasSimulatingLocally = bSimulateLocally;
+    // Proxies are positioned from replicated state every tick, so the body must not fall on its own.
+    PhysicsMesh->SetEnableGravity(bSimulateLocally);
+    NetStateSendAccumulator = 0.0f;
+}
+
+void APhysicsVehicle::PublishNetState(float DeltaSeconds)
+{
+    FVehicleNetState State;
+    State.Location = PhysicsMesh->GetComponentLocation();
+    State.Rotation = PhysicsMesh->GetComponentRotation();
+    State.LinearVelocity = PhysicsMesh->GetPhysicsLinearVelocity();
+    State.SteeringAngle = static_cast<float>(CurrentSteeringAngle);
+
+    if (HasAuthority())
+    {
+        VehicleNetState = State;
+        return;
+    }
+
+    NetStateSendAccumulator += DeltaSeconds;
+    if (NetStateSendAccumulator >= 1.0f / 30.0f)
+    {
+        NetStateSendAccumulator = 0.0f;
+        Server_UpdateNetState(State);
+    }
+}
+
+void APhysicsVehicle::Server_UpdateNetState_Implementation(FVehicleNetState NewState)
+{
+    if (IsLocallyControlled())
+    {
+        return;
+    }
+
+    VehicleNetState = NewState;
+    VehicleNetStateTime = GetWorld()->GetTimeSeconds();
+    bHasVehicleNetState = true;
+}
+
+void APhysicsVehicle::OnRep_VehicleNetState()
+{
+    VehicleNetStateTime = GetWorld()->GetTimeSeconds();
+    if (!bHasVehicleNetState)
+    {
+        bHasVehicleNetState = true;
+        SetActorLocationAndRotation(VehicleNetState.Location, VehicleNetState.Rotation, false, nullptr,
+            ETeleportType::TeleportPhysics);
+    }
+}
+
+void APhysicsVehicle::SmoothNetworkMovement(float DeltaSeconds)
+{
+    if (!bHasVehicleNetState)
+    {
+        return;
+    }
+
+    // Dead-reckon with the last known velocity, then ease the remaining error away.
+    const FVector NetVelocity(VehicleNetState.LinearVelocity);
+    const double Age = FMath::Min(GetWorld()->GetTimeSeconds() - VehicleNetStateTime, 0.25);
+    const FVector Predicted = FVector(VehicleNetState.Location) + NetVelocity * Age;
+    const FVector Current = GetActorLocation();
+
+    FVector NewLocation = Predicted;
+    FQuat NewRotation = VehicleNetState.Rotation.Quaternion();
+    if (FVector::DistSquared(Current, Predicted) <= FMath::Square(500.0))
+    {
+        NewLocation = FMath::VInterpTo(Current + NetVelocity * DeltaSeconds, Predicted, DeltaSeconds, 10.0f);
+        NewRotation = FQuat::Slerp(GetActorQuat(), NewRotation, 1.0 - FMath::Exp(-12.0 * DeltaSeconds));
+    }
+
+    // The body keeps simulating on every machine (same setup the owner uses); it is just teleported each tick.
+    SetActorLocationAndRotation(NewLocation, NewRotation, false, nullptr, ETeleportType::TeleportPhysics);
+    PhysicsMesh->SetPhysicsLinearVelocity(NetVelocity);
+    PhysicsMesh->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
 }
 
 void APhysicsVehicle::ApplyVehicleDamage(double Damage)
@@ -1533,16 +1890,35 @@ void APhysicsVehicle::Die()
         return;
     }
 
-    const FVector PhysicsLocation = PhysicsMesh->GetComponentLocation();
-    const FVector ImpulseLocation = PhysicsLocation + FVector(
-        FMath::FRandRange(-100.0f, 100.0f),
-        FMath::FRandRange(-100.0f, 100.0f),
-        0.0f);
+    if (PendingMachineGunPredictionId != 0)
+    {
+        Client_RejectProjectilePrediction(PendingMachineGunPredictionId);
+        PendingMachineGunPredictionId = 0;
+    }
+    if (PendingWeaponPredictionId != 0)
+    {
+        Client_RejectProjectilePrediction(PendingWeaponPredictionId);
+        PendingWeaponPredictionId = 0;
+    }
+    bIsDead = true;
+    bFireMachinegun = false;
+    bFireSelectedWeapon = false;
+
     const FVector VehicleImpulse(
         FMath::FRandRange(-50000.0f, 50000.0f),
         FMath::FRandRange(-50000.0f, 50000.0f),
         85000.0f);
-    PhysicsMesh->AddImpulseAtLocation(VehicleImpulse, ImpulseLocation);
+    const FVector ImpulseOffset(
+        FMath::FRandRange(-100.0f, 100.0f),
+        FMath::FRandRange(-100.0f, 100.0f),
+        0.0f);
+    Multicast_PlayDeath(VehicleImpulse, ImpulseOffset);
+}
+
+void APhysicsVehicle::Multicast_PlayDeath_Implementation(FVector VehicleImpulse, FVector ImpulseOffset)
+{
+    const FVector PhysicsLocation = PhysicsMesh->GetComponentLocation();
+    PhysicsMesh->AddImpulseAtLocation(VehicleImpulse, PhysicsLocation + ImpulseOffset);
 
     USceneComponent* WheelPositions[] = {Wheel_FL_Pos, Wheel_RL_Pos, Wheel_FR_Pos, Wheel_RR_Pos};
     for (USceneComponent* WheelPosition : WheelPositions)
@@ -1613,7 +1989,30 @@ void APhysicsVehicle::Die()
         UE_LOG(LogPhysicsVehicle, Error, TEXT("Death explosion system or main fire component is not configured."));
     }
 
-    bIsDead = true;
+    if (PhysicsMesh)
+    {
+        UMaterialInterface* BurntMaterial = LoadObject<UMaterialInterface>(nullptr,
+            TEXT("/Game/Blueprints/PhysicsVehicles/nissan/nissanv16_basecolor_002.nissanv16_basecolor_002"));
+        if (BurntMaterial)
+        {
+            // Replace the body slot (nissanv16_basecolor_001); fall back to slot 0.
+            int32 BodySlot = 0;
+            const TArray<UMaterialInterface*> Materials = PhysicsMesh->GetMaterials();
+            for (int32 Index = 0; Index < Materials.Num(); ++Index)
+            {
+                if (Materials[Index] && Materials[Index]->GetName().Contains(TEXT("nissanv16_basecolor_001")))
+                {
+                    BodySlot = Index;
+                    break;
+                }
+            }
+            PhysicsMesh->SetMaterial(BodySlot, BurntMaterial);
+        }
+        else
+        {
+            UE_LOG(LogPhysicsVehicle, Error, TEXT("Burnt vehicle material could not be loaded."));
+        }
+    }
 }
 
 void APhysicsVehicle::HandleAnyDamage(AActor*, float Damage, const UDamageType*,

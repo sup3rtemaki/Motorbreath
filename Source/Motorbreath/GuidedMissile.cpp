@@ -13,6 +13,7 @@
 
 AGuidedMissile::AGuidedMissile()
 {
+    Damage = 15.0;
     ProjectileMovement->MaxSpeed = 70000.0f;
 
     static ConstructorHelpers::FObjectFinder<UMaterialInterface> GuidedMaterialFinder(

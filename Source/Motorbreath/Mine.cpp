@@ -16,6 +16,7 @@
 AMine::AMine()
 {
     PrimaryActorTick.bCanEverTick = true;
+    Damage = 30.0;
 
     CollisionBox->SetCollisionProfileName(TEXT("BlockAllDynamic"));
     CollisionBox->SetNotifyRigidBodyCollision(true);

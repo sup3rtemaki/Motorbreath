@@ -53,6 +53,9 @@ void AItem::OnCapsuleBeginOverlap(UPrimitiveComponent* OverlappedComponent, AAct
         return;
     }
 
-    Vehicle->AddWeapon(Item);
+    if (Vehicle->HasAuthority())
+    {
+        Vehicle->AddWeapon(Item);
+    }
     Destroy();
 }

@@ -12,7 +12,8 @@
 
 AMissile::AMissile()
 {
-	PrimaryActorTick.bCanEverTick = true;
+    PrimaryActorTick.bCanEverTick = true;
+    Damage = 25.0;
 
 	CollisionBox->InitCapsuleSize(33.844398f, 33.844398f);
 	CollisionBox->SetCollisionProfileName(TEXT("BlockAll"));

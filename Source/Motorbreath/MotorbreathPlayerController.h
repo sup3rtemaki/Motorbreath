@@ -118,4 +118,5 @@ private:
     void Client_CreateHUDAndMappingContext_Implementation();
 
     FTimerHandle ConfirmPossessionRetryHandle;
+    bool bUpdateRadarInNativeCode = false;
 };

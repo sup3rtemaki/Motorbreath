@@ -1,5 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "../Bullet.h"
 #include "../PhysicsVehicle.h"
 
 #include "Engine/World.h"
@@ -74,6 +75,53 @@ bool FPhysicsVehicleMachineGunTest::RunTest(const FString& Parameters)
                 2.0);
         }
     }
+
+    World->DestroyWorld(false);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPredictedProjectileDamageTest, "Motorbreath.PhysicsVehicle.PredictedProjectileDamage",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPredictedProjectileDamageTest::RunTest(const FString& Parameters)
+{
+    UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+    if (!TestNotNull(TEXT("Test world"), World))
+    {
+        return false;
+    }
+
+    APhysicsVehicle* Vehicle = World->SpawnActor<APhysicsVehicle>();
+    FActorSpawnParameters SpawnParameters;
+    SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    ABullet* RealBullet = World->SpawnActor<ABullet>(ABullet::StaticClass(),
+        FVector(10000.0, 0.0, 0.0), FRotator::ZeroRotator, SpawnParameters);
+    ABullet* PredictedBullet = World->SpawnActor<ABullet>(ABullet::StaticClass(),
+        FVector(20000.0, 0.0, 0.0), FRotator::ZeroRotator, SpawnParameters);
+    FDoubleProperty* Hp = FindFProperty<FDoubleProperty>(APhysicsVehicle::StaticClass(), TEXT("Hp"));
+    FDoubleProperty* Armor = FindFProperty<FDoubleProperty>(APhysicsVehicle::StaticClass(), TEXT("Armor"));
+    if (!TestNotNull(TEXT("Vehicle"), Vehicle) || !TestNotNull(TEXT("Real bullet"), RealBullet) ||
+        !TestNotNull(TEXT("Predicted bullet"), PredictedBullet) || !TestNotNull(TEXT("Health"), Hp) ||
+        !TestNotNull(TEXT("Armor"), Armor))
+    {
+        World->DestroyWorld(false);
+        return false;
+    }
+
+    FScriptDelegate DamageDelegate;
+    DamageDelegate.BindUFunction(Vehicle, FName(TEXT("HandleAnyDamage")));
+    Vehicle->OnTakeAnyDamage.AddUnique(DamageDelegate);
+    Hp->SetPropertyValue_InContainer(Vehicle, 100.0);
+    Armor->SetPropertyValue_InContainer(Vehicle, 0.0);
+
+    PredictedBullet->SetPredictedVisual();
+    PredictedBullet->CauseDamage(Vehicle);
+    TestEqual(TEXT("Predicted projectile cannot damage a vehicle"), Hp->GetPropertyValue_InContainer(Vehicle), 100.0);
+    TestFalse(TEXT("Predicted projectile does not collide"), PredictedBullet->GetActorEnableCollision());
+    TestFalse(TEXT("Predicted projectile does not replicate"), PredictedBullet->GetIsReplicated());
+
+    RealBullet->CauseDamage(Vehicle);
+    TestEqual(TEXT("Authoritative projectile still damages a vehicle"), Hp->GetPropertyValue_InContainer(Vehicle), 98.0);
 
     World->DestroyWorld(false);
     return true;

@@ -5,6 +5,7 @@
 #include "Bullet.generated.h"
 
 class UStaticMeshComponent;
+class UProjectileMovementComponent;
 class UNiagaraSystem;
 class UPrimitiveComponent;
 
@@ -18,6 +19,7 @@ public:
 
 protected:
     virtual void BeginPlay() override;
+    virtual void Destroyed() override;
 
     UFUNCTION()
     void OnCollisionBoxHit(UPrimitiveComponent* HitComponent, AActor* OtherActor,
@@ -26,6 +28,9 @@ protected:
 public:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Bullet")
     TObjectPtr<UStaticMeshComponent> StaticMesh;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Bullet")
+    TObjectPtr<UProjectileMovementComponent> ProjectileMovement;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Bullet")
     TObjectPtr<UNiagaraSystem> HitEffect;

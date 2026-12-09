@@ -22,6 +22,7 @@ class UNiagaraComponent;
 class UNiagaraSystem;
 class UDamageType;
 class AController;
+class ADamageActorBase;
 
 UENUM(BlueprintType)
 enum class EPhysicsVehicleWheelDrive : uint8
@@ -29,6 +30,24 @@ enum class EPhysicsVehicleWheelDrive : uint8
     FrontWheelDrive,
     RearWheelDrive,
     AllWheelDrive
+};
+
+USTRUCT()
+struct FVehicleNetState
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    FVector_NetQuantize100 Location = FVector::ZeroVector;
+
+    UPROPERTY()
+    FRotator Rotation = FRotator::ZeroRotator;
+
+    UPROPERTY()
+    FVector_NetQuantize10 LinearVelocity = FVector::ZeroVector;
+
+    UPROPERTY()
+    float SteeringAngle = 0.0f;
 };
 
 UCLASS()
@@ -59,7 +78,7 @@ public:
     void RequestMachineGunFire();
 
     UFUNCTION(Server, Unreliable, Category = "Vehicle|Weapons")
-    void Server_RequestMachineGunFire();
+    void Server_RequestMachineGunFire(int32 PredictionId);
 
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Weapons")
     void FireMachinegun();
@@ -67,8 +86,11 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Weapons")
     void RequestSelectedWeaponFire();
 
-    UFUNCTION(Server, Unreliable, Category = "Vehicle|Weapons")
-    void Server_RequestSelectedWeaponFire();
+    UFUNCTION(Server, Reliable, Category = "Vehicle|Weapons")
+    void Server_RequestSelectedWeaponFire(int32 PredictionId);
+
+    void ConfirmPredictedProjectile(int32 PredictionId);
+    void CancelPredictedProjectileOnClient(int32 PredictionId);
 
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Weapons")
     void FireSelectedWeapon();
@@ -81,6 +103,9 @@ public:
 
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Inventory")
     void CycleInventoryDescending();
+
+    UFUNCTION(Server, Reliable)
+    void Server_CycleInventory(bool bAscending);
 
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Effects")
     void HandleSkidMarks(UNiagaraComponent* NiagaraSystem, double Slip, bool Grounded,
@@ -96,6 +121,20 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Movement")
     void SetVehicleAcceleration(double NewAcceleration);
 
+    /** Applies steering input on the machine that controls the vehicle (it simulates its own physics). */
+    UFUNCTION(BlueprintCallable, Category = "Vehicle|Steering")
+    void SetVehicleSteering(double NewSteeringAngle, bool IsSteering);
+
+    /** True on the machine that owns the vehicle physics: the controlling client, the host, or the server for AI. */
+    bool ShouldSimulateLocally() const;
+
+    /** Owning client reports its simulated state; the server relays it to the other clients. */
+    UFUNCTION(Server, Unreliable)
+    void Server_UpdateNetState(FVehicleNetState NewState);
+
+    UFUNCTION(NetMulticast, Reliable)
+    void Multicast_PlayDeath(FVector VehicleImpulse, FVector ImpulseOffset);
+
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Movement")
     void SetVehicleBrake(double NewBrake, bool Handbrake);
 
@@ -110,6 +149,9 @@ public:
 
     UFUNCTION(BlueprintCallable, NetMulticast, Unreliable, Category = "Vehicle|Replication")
     void Multicast_UpdateTransform(FVector NewLocation, FRotator NewRotation);
+
+    UFUNCTION(NetMulticast, Unreliable)
+    void Multicast_SpawnNiagara(UNiagaraSystem* System, FVector Location, FRotator Rotation, FVector Scale);
 
     UFUNCTION(BlueprintCallable, Category = "Vehicle|Health")
     void ApplyVehicleDamage(double Damage);
@@ -273,7 +315,7 @@ protected:
     UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "Vehicle|Camera")
     double SpringArmRoll = 0.0;
 
-    UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "Vehicle|Health")
+    UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Replicated, Category = "Vehicle|Health")
     bool bIsDead = false;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vehicle|Suspension")
@@ -407,6 +449,34 @@ protected:
 
     UPROPERTY(ReplicatedUsing = OnRep_TargetRotation, VisibleAnywhere, BlueprintReadWrite, Category = "Vehicle|Replication")
     FRotator TargetRotation = FRotator::ZeroRotator;
+
+    /** Server-simulated state; clients keep the body kinematic and smooth toward it. */
+    UPROPERTY(ReplicatedUsing = OnRep_VehicleNetState)
+    FVehicleNetState VehicleNetState;
+
+    UFUNCTION()
+    void OnRep_VehicleNetState();
+
+    void SmoothNetworkMovement(float DeltaSeconds);
+    void PublishNetState(float DeltaSeconds);
+    void UpdateSimulationMode(bool bSimulateLocally);
+
+    bool bHasVehicleNetState = false;
+    bool bWasSimulatingLocally = true;
+    double VehicleNetStateTime = 0.0;
+    float NetStateSendAccumulator = 0.0f;
+
+    int32 PredictProjectile(UClass* ProjectileClass, USceneComponent* SpawnPoint);
+
+    UFUNCTION(Client, Reliable)
+    void Client_RejectProjectilePrediction(int32 PredictionId);
+
+    TMap<int32, TWeakObjectPtr<ADamageActorBase>> PredictedProjectiles;
+    int32 NextProjectilePredictionId = 1;
+    int32 PendingMachineGunPredictionId = 0;
+    int32 PendingWeaponPredictionId = 0;
+    double PredictedMachineGunCooldown = 0.0;
+    double PredictedWeaponCooldown = 0.0;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadWrite, Category = "Vehicle|Replication")
     FVector InterpTargetLocation = FVector::ZeroVector;

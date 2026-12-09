@@ -14,6 +14,14 @@ class MOTORBREATH_API ADamageActorBase : public AActor
 public:
     ADamageActorBase();
 
+    virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+    virtual void OnRep_Owner() override;
+    virtual void Destroyed() override;
+
+    void SetPredictionId(int32 InPredictionId);
+    void SetPredictedVisual();
+    bool IsPredictedVisual() const { return bPredictedVisual; }
+
     UFUNCTION(BlueprintCallable, Category = "Damage")
     void CauseDamage(AActor* OtherActor);
 
@@ -41,4 +49,14 @@ protected:
     /** Collision capsule shared by damage-actor subclasses. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Damage")
     TObjectPtr<UCapsuleComponent> CollisionBox;
+
+private:
+    UPROPERTY(ReplicatedUsing = OnRep_PredictionId)
+    int32 PredictionId = 0;
+
+    UFUNCTION()
+    void OnRep_PredictionId();
+
+    void ReconcilePrediction();
+    bool bPredictedVisual = false;
 };
