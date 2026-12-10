@@ -85,6 +85,18 @@ void AItemSpawner::BeginPlay()
         return;
     }
 
+    if (ItemType == EItemType::MedKit || ItemType == EItemType::RepairKit)
+    {
+        // The placed kit is only a template. Kits are replicated, so only the server spawns them.
+        Item->SetActorHiddenInGame(true);
+        Item->SetActorEnableCollision(false);
+        if (!HasAuthority())
+        {
+            SetActorTickEnabled(false);
+            return;
+        }
+    }
+
     bConfigured = true;
     SpawnedItem = SpawnItemByType(ItemType);
 }

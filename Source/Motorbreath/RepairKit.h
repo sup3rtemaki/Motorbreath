@@ -1,15 +1,14 @@
-// // Fill out your copyright notice in the Description page of Project Settings.
+#pragma once
 
-// #pragma once
+#include "CoreMinimal.h"
+#include "HealPickup.h"
+#include "RepairKit.generated.h"
 
-// #include "CoreMinimal.h"
+UCLASS()
+class MOTORBREATH_API ARepairKit : public AHealPickup
+{
+    GENERATED_BODY()
 
-// /**
-//  * 
-//  */
-// class MOTORBREATH_API RepairKit
-// {
-// public:
-// 	RepairKit();
-// 	~RepairKit();
-// };
+public:
+    ARepairKit();
+};

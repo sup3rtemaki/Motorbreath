@@ -108,7 +108,7 @@ void AMine::NotifyActorBeginOverlap(AActor* OtherActor)
 void AMine::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
-    if (IsActorBeingDestroyed())
+    if (IsActorBeingDestroyed() || bExploded)
     {
         return;
     }
@@ -135,7 +135,7 @@ void AMine::Tick(float DeltaSeconds)
 void AMine::OnCollisionBoxHit(UPrimitiveComponent*, AActor* OtherActor,
     UPrimitiveComponent*, FVector, const FHitResult&)
 {
-    if (!bReady)
+    if (!HasAuthority() || !bReady || bExploded)
     {
         return;
     }
@@ -146,7 +146,19 @@ void AMine::OnCollisionBoxHit(UPrimitiveComponent*, AActor* OtherActor,
         return;
     }
 
+    bExploded = true;
+    bReady = false;
     CauseDamage(Vehicle);
+    Multicast_Explode();
+    // A short lifespan lets the multicast reach clients before the actor is destroyed.
+    SetLifeSpan(0.5f);
+}
+
+void AMine::Multicast_Explode_Implementation()
+{
+    bExploded = true;
+    SetActorEnableCollision(false);
+    SetActorHiddenInGame(true);
 
     UNiagaraSystem* ExplosionSystem = LoadObject<UNiagaraSystem>(nullptr, TEXT("/Game/VFX/NS_Explosion.NS_Explosion"));
     const FVector MeshLocation = StaticMesh ? StaticMesh->GetComponentLocation() : GetActorLocation();
@@ -193,6 +205,8 @@ void AMine::OnCollisionBoxHit(UPrimitiveComponent*, AActor* OtherActor,
             BlastClass, SpawnTransform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::Undefined);
         if (Blast)
         {
+            // Every machine spawns its own blast, because each client simulates its own vehicle.
+            Blast->SetReplicates(false);
             const bool bConfigured = AImpulseBlast::ConfigureSpawnedBlast(Blast, 5000.0, 5.0);
             if (!bConfigured)
             {
@@ -209,5 +223,4 @@ void AMine::OnCollisionBoxHit(UPrimitiveComponent*, AActor* OtherActor,
             UE_LOG(LogTemp, Error, TEXT("Failed to spawn the impulse blast."));
         }
     }
-    DestroySelf();
 }

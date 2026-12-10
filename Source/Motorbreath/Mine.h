@@ -31,6 +31,13 @@ protected:
     UFUNCTION()
     void OnCollisionBoxHit(UPrimitiveComponent* HitComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, FVector NormalImpulse, const FHitResult& Hit);
 
+    /** Plays the explosion effects and spawns the local impulse blast on every machine. */
+    UFUNCTION(NetMulticast, Reliable)
+    void Multicast_Explode();
+
+private:
+    bool bExploded = false;
+
 public:
     /** Whether the mine has become active and can trigger on hit. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mine")

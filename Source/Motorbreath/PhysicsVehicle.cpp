@@ -1,4 +1,6 @@
 #include "PhysicsVehicle.h"
+#include "MedKit.h"
+#include "RepairKit.h"
 
 #include "Blueprint/UserWidget.h"
 #include "Components/ActorComponent.h"
@@ -2023,11 +2025,13 @@ void APhysicsVehicle::HandleAnyDamage(AActor*, float Damage, const UDamageType*,
         return;
     }
 
-    if (DamageCauser && ArmorRepairCauserClass && DamageCauser->GetClass() == ArmorRepairCauserClass.Get())
+    if (DamageCauser && (DamageCauser->IsA<ARepairKit>()
+        || (ArmorRepairCauserClass && DamageCauser->GetClass() == ArmorRepairCauserClass.Get())))
     {
         HealArmor(Damage);
     }
-    else if (DamageCauser && HealthRepairCauserClass && DamageCauser->GetClass() == HealthRepairCauserClass.Get())
+    else if (DamageCauser && (DamageCauser->IsA<AMedKit>()
+        || (HealthRepairCauserClass && DamageCauser->GetClass() == HealthRepairCauserClass.Get())))
     {
         HealHealth(Damage);
     }
